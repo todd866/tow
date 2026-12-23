@@ -72,7 +72,7 @@ pub fn level(i: usize) -> Level {
             current_x: all,
             ferry: None,
             tugs: left,
-            par: 50.0,
+            par: 65.0,
         },
         1 => Level {
             name: "Quarter turn",
@@ -83,7 +83,7 @@ pub fn level(i: usize) -> Level {
             current_x: all,
             ferry: None,
             tugs: left,
-            par: 70.0,
+            par: 100.0,
         },
         2 => Level {
             name: "The gap",
@@ -94,7 +94,7 @@ pub fn level(i: usize) -> Level {
             current_x: (70.0, 145.0),
             ferry: None,
             tugs: left,
-            par: 70.0,
+            par: 80.0,
         },
         3 => Level {
             name: "The ferry",
@@ -111,7 +111,7 @@ pub fn level(i: usize) -> Level {
                 first: 20.0,
             }),
             tugs: left,
-            par: 75.0,
+            par: 85.0,
         },
         _ => {
             let mut a = barge((50.0, 44.0, FLAT), (206.0, 30.0, FLAT));
@@ -130,7 +130,7 @@ pub fn level(i: usize) -> Level {
                 current_x: (30.0, 230.0),
                 ferry: None,
                 tugs: [v(20.0, 30.0), v(20.0, 114.0), v(20.0, 58.0), v(20.0, 86.0)],
-                par: 90.0,
+                par: 100.0,
             }
         }
     }

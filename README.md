@@ -39,6 +39,7 @@ rope never.
   and in a browser (`test/page.mjs` checks five one-minute games).
 - `sim`: scripted crews. `tow-sim table 16` plays every level; `tow-sim film` draws a
   game as pictures over time, as in `pictures/`.
+- `results.txt`: 960 games by scripted crews.
 - `web`: the page. `./build.sh` makes `www/tow.html`.
 
     cargo test --release -p tow-core
