@@ -1,0 +1,8 @@
+[package]
+name = "tow-core"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# Pure Rust sine and cosine, so every machine gets the same bits
+libm = "0.2"

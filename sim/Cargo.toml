@@ -1,0 +1,6 @@
+[package]
+name = "tow-sim"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+tow-core = { path = "../core" }

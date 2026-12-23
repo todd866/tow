@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Tow</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0b1c2c; overflow: hidden; }
+  canvas { display: block; margin: auto; position: absolute; inset: 0; }
+</style>
+<canvas id="c"></canvas>
+<script>
+const WASM = "@WASM@";
+const LEVELS = @LEVELS@;
+const TUG = ["#ff6358", "#4dd0ff", "#7ee787", "#ffd652"];
+const canvas = document.getElementById("c"), g = canvas.getContext("2d");
+const W = 256, H = 144;
+let api, k = 5;
+
+function size() {
+  const s = Math.min(innerWidth / W, innerHeight / H), d = devicePixelRatio || 1;
+  canvas.style.width = W * s + "px"; canvas.style.height = H * s + "px";
+  canvas.width = W * s * d; canvas.height = H * s * d; k = s * d;
+}
+addEventListener("resize", size);
+
+// ---------- who is playing
+// A seat is {read(): {x, y, hook, haul, slack, ok, back}, name}
+const keys = new Set();
+addEventListener("keydown", e => { keys.add(e.code); if (/Arrow|Space|Slash|Period|Comma/.test(e.code)) e.preventDefault(); });
+addEventListener("keyup", e => keys.delete(e.code));
+addEventListener("blur", () => keys.clear());
+const board = (l, r, u, d, hook, haul, slack) => () => ({
+  x: keys.has(r) - keys.has(l), y: keys.has(d) - keys.has(u),
+  hook: keys.has(hook), haul: keys.has(haul), slack: keys.has(slack) });
+const SOURCES = [
+  { id: "k1", name: "WASD", help: "F rope   R in   G out", read: board("KeyA", "KeyD", "KeyW", "KeyS", "KeyF", "KeyR", "KeyG") },
+  { id: "k2", name: "Arrows", help: "/ rope   . in   , out", read: board("ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Slash", "Period", "Comma") }];
+const pads = () => [...(navigator.getGamepads?.() ?? [])].filter(p => p && p.connected);
+const dead = v => Math.abs(v) < 0.18 ? 0 : v;
+const down = (p, i) => !!p.buttons[i] && (p.buttons[i].pressed || p.buttons[i].value > 0.3);
+function padRead(index, half) {
+  const p = navigator.getGamepads()[index];
+  if (!p) return { x: 0, y: 0, gone: true };
+  if (half === undefined) return {
+    x: dead(p.axes[0]) || down(p, 15) - down(p, 14), y: dead(p.axes[1]) || down(p, 13) - down(p, 12),
+    hook: down(p, 0), haul: down(p, 7) || down(p, 5), slack: down(p, 6) || down(p, 4) };
+  // One person, two tugs: a stick, a shoulder and a trigger each
+  return half ? { x: dead(p.axes[2]), y: dead(p.axes[3]), hook: down(p, 5), haul: down(p, 7), slack: down(p, 11) }
+              : { x: dead(p.axes[0]), y: dead(p.axes[1]), hook: down(p, 4), haul: down(p, 6), slack: down(p, 10) };
+}
+let seats = [], mode = "join", level = 0, note = "", shake = 0, flash = [];
+const was = {};
+const edge = (name, now) => { const hit = now && !was[name]; was[name] = now; return hit; };
+
+function rumble(seat, strong, ms) {
+  const p = seat?.pad !== undefined && navigator.getGamepads()[seat.pad];
+  p?.vibrationActuator?.playEffect?.("dual-rumble", { duration: ms, strongMagnitude: strong, weakMagnitude: strong }).catch(() => {});
+}
+function sit(seat) { if (seats.length < 4 && !seats.some(s => s.id === seat.id)) seats.push(seat); }
+function leave(id) { seats = seats.filter(s => !s.id.startsWith(id)); }
+
+function lobby() {
+  for (const s of SOURCES) {
+    if (edge("j" + s.id, s.read().hook)) seats.some(x => x.id === s.id) ? leave(s.id) : sit(s);
+  }
+  for (const p of pads()) {
+    const id = "p" + p.index, here = seats.some(s => s.id.startsWith(id));
+    if (edge(id + "a", down(p, 0)) && !here) sit({ id, name: "Pad " + (p.index + 1), help: "A rope   RT in   LT out", pad: p.index, read: () => padRead(p.index) });
+    if (edge(id + "y", down(p, 3)) && !here && seats.length < 3) for (const h of [0, 1])
+      sit({ id: id + "h" + h, name: "Pad " + (p.index + 1) + (h ? " right" : " left"), help: h ? "RB rope   RT in" : "LB rope   LT in", pad: p.index, read: () => padRead(p.index, h) });
+    if (edge(id + "b", down(p, 1))) leave(id);
+    if (edge(id + "l", down(p, 14) || down(p, 4))) pick(-1);
+    if (edge(id + "r", down(p, 15) || down(p, 5))) pick(1);
+  }
+  for (let i = 0; i < 5; i++) if (edge("n" + i, keys.has("Digit" + (i + 1)))) level = i;
+  if (startPressed() && seats.length) begin();
+}
+const pick = d => { level = (level + d + 5) % 5; };
+const startPressed = () => edge("start", keys.has("Enter") || keys.has("Space") || pads().some(p => down(p, 9)));
+const menuPressed = () => edge("menu", keys.has("Escape") || pads().some(p => down(p, 8)));
+function begin() { api.start(level, seats.length); mode = "play"; flash = []; over = 0; }
+let over = 0;
+
+// ---------- the picture as numbers
+function look() {
+  const at = api.picture(), n = api.picture_len();
+  const a = new Float32Array(api.memory.buffer, at, n); let i = 0;
+  const t = m => a.subarray(i, i += m);
+  const [time, outcome, par, cx, cy, ca, cb] = t(7), [nt, nl, nq, nf, ne] = t(5);
+  const s = { time, outcome, par, cx, cy, ca, cb, tugs: [], loads: [], quays: [], events: [] };
+  for (let j = 0; j < nt; j++) {
+    const [x, y, angle, tx, ty, waiting, snaps] = t(7), [near, nx, ny] = t(3), [roped] = t(1);
+    const tug = { x, y, angle, tx, ty, waiting, snaps, near: near && [nx, ny], rope: null };
+    if (roped) { const [length, pull] = t(2); tug.rope = { length, pull, p: t(34) }; }
+    s.tugs.push(tug);
+  }
+  for (let j = 0; j < nl; j++) {
+    const [x, y, angle, l, w, damage, vx, vy] = t(8), [bx, by, ba, held, done] = t(5);
+    s.loads.push({ x, y, angle, l, w, damage, vx, vy, bx, by, ba, held, done });
+  }
+  for (let j = 0; j < nq; j++) s.quays.push(t(4));
+  if (nf) s.ferry = t(3);
+  for (let j = 0; j < ne; j++) s.events.push([...t(3)]);
+  return s;
+}
+
+function at(x, y, a, f) { g.save(); g.translate(x, y); g.rotate(a); f(); g.restore(); }
+function box(l, w, r = 0) { g.beginPath(); g.roundRect(-l / 2, -w / 2, l, w, r); }
+function text(s, x, y, px, colour = "#fff", align = "center") {
+  g.font = `600 ${px}px system-ui, sans-serif`; g.textAlign = align; g.textBaseline = "middle"; g.fillStyle = colour; g.fillText(s, x, y);
+}
+function draw(s) {
+  g.setTransform(k, 0, 0, k, 0, 0);
+  g.fillStyle = "#14304a"; g.fillRect(0, 0, W, H);
+  if (shake > 0) { g.translate(Math.sin(shake * 90) * shake * 2, Math.cos(shake * 70) * shake * 2); shake -= 1 / 60; }
+  if (s.cx || s.cy) {
+    g.strokeStyle = "#31597d"; g.lineWidth = 0.7;
+    const move = (s.time * Math.hypot(s.cx, s.cy) * 2) % 18, u = Math.sign(s.cy);
+    for (let x = s.ca + 7; x < s.cb; x += 14) for (let y = -18; y < H + 18; y += 18) {
+      g.beginPath(); g.moveTo(x, y + move * u); g.lineTo(x, y + move * u + 6 * u); g.lineTo(x - 1.5, y + move * u + 4 * u);
+      g.moveTo(x, y + move * u + 6 * u); g.lineTo(x + 1.5, y + move * u + 4 * u); g.stroke();
+    }
+  }
+  g.fillStyle = "#6a6e77";
+  for (const [x, y, w, h] of s.quays) { g.fillRect(x - w / 2, y - h / 2, w, h); }
+  for (const l of s.loads) if (!l.done) at(l.bx, l.by, l.ba, () => {
+    g.strokeStyle = l.held > 0 ? "#7ee787" : "#fff"; g.lineWidth = 1; g.setLineDash([4, 2.5]); box(l.l + 4, l.w + 4, 1.5); g.stroke(); g.setLineDash([]);
+  });
+  for (const l of s.loads) {
+    const v = Math.hypot(l.vx, l.vy);
+    at(l.x, l.y, l.angle, () => {
+      g.fillStyle = l.done ? "#8fc79a" : `hsl(${36 - 30 * l.damage} ${50 + 35 * l.damage}% ${62 - 14 * l.damage}%)`;
+      box(l.l, l.w, 1); g.fill();
+      g.strokeStyle = "#0006"; g.lineWidth = 0.5; for (let q = 1; q < 4; q++) { g.beginPath(); g.moveTo(-l.l / 2 + q * l.l / 4, -l.w / 2 + 1); g.lineTo(-l.l / 2 + q * l.l / 4, l.w / 2 - 1); g.stroke(); }
+      g.fillStyle = "#222"; for (const [x, y] of [[1, 1], [1, -1], [-1, 1], [-1, -1], [0, 1], [0, -1]]) { g.beginPath(); g.arc(x * l.l / 2, y * l.w / 2, 0.9, 0, 7); g.fill(); }
+    });
+    if (!l.done && v > 0.15) { // which way it is going, green when slow enough to catch
+      g.strokeStyle = v < 0.7 ? "#7ee787" : "#ffffffb0"; g.lineWidth = 1.1; g.beginPath(); g.moveTo(l.x, l.y);
+      const ex = l.x + l.vx * 9, ey = l.y + l.vy * 9, a = Math.atan2(l.vy, l.vx); g.lineTo(ex, ey);
+      g.moveTo(ex - 3 * Math.cos(a - 0.5), ey - 3 * Math.sin(a - 0.5)); g.lineTo(ex, ey); g.lineTo(ex - 3 * Math.cos(a + 0.5), ey - 3 * Math.sin(a + 0.5)); g.stroke();
+    }
+  }
+  if (s.ferry) at(s.ferry[0], s.ferry[1], s.ferry[2], () => { g.fillStyle = "#f2f2f2"; box(30, 10, 3); g.fill(); g.fillStyle = "#c33"; g.fillRect(-9, -3, 14, 6); });
+  s.tugs.forEach((t, i) => {
+    if (!t.rope) return;
+    const p = t.rope.p, tight = Math.min(1, t.rope.pull * 1.6);
+    g.beginPath(); g.moveTo(p[0], p[1]); for (let j = 2; j < 34; j += 2) g.lineTo(p[j], p[j + 1]);
+    g.lineJoin = g.lineCap = "round";
+    if (t.rope.pull < 0.017) { g.strokeStyle = "#7fa3bd88"; g.lineWidth = 0.6; } else { g.strokeStyle = `hsl(${50 - 50 * tight} 100% ${82 - 25 * tight}%)`; g.lineWidth = 1 + (tight > 0.8 ? Math.sin(s.time * 120) * 0.4 : 0); }
+    g.stroke();
+  });
+  s.tugs.forEach((t, i) => {
+    if (t.near) { g.strokeStyle = TUG[i]; g.lineWidth = 0.8; g.beginPath(); g.arc(t.near[0], t.near[1], 2.6, 0, 7); g.stroke(); }
+    const power = Math.hypot(t.tx, t.ty);
+    if (power > 0.1) { g.strokeStyle = "#ffffff50"; g.lineWidth = 2; g.beginPath(); g.moveTo(t.x - t.tx * 6, t.y - t.ty * 6); g.lineTo(t.x - t.tx * 13, t.y - t.ty * 13); g.stroke(); }
+    at(t.x, t.y, t.angle, () => {
+      g.fillStyle = TUG[i]; g.beginPath(); g.moveTo(-6.5, -2.1); g.lineTo(3, -2.65); g.lineTo(6.5, 0); g.lineTo(3, 2.65); g.lineTo(-6.5, 2.1); g.closePath(); g.fill();
+      g.fillStyle = "#0008"; g.fillRect(0, -1.3, 2.6, 2.6); g.beginPath(); g.arc(-1, 0, 0.7, 0, 7); g.fill();
+    });
+    if (t.waiting > 0) text("new rope " + Math.ceil(t.waiting), t.x, t.y - 7, 4.5, TUG[i]);
+  });
+  flash = flash.filter(f => (f.left -= 1 / 60) > 0);
+  for (const f of flash) { g.globalAlpha = Math.min(1, f.left); text(f.text, f.x, f.y - (1 - f.left) * 6, 6, f.colour); g.globalAlpha = 1; }
+}
+function happened(s) {
+  for (const [kind, who, much] of s.events) {
+    if (kind === 2) { const t = s.tugs[who]; flash.push({ text: "SNAP", x: t.x, y: t.y - 6, colour: "#ff6358", left: 1.2 }); shake = 0.25; rumble(seats[who], 1, 250); }
+    if (kind === 3) { const l = s.loads[who]; if (much > 0.6) flash.push({ text: much > 1.6 ? "CRUNCH" : "bump", x: l.x, y: l.y, colour: "#ffd652", left: 1 }); shake = Math.max(shake, Math.min(0.35, much * 0.12)); seats.forEach(q => rumble(q, Math.min(1, much / 2), 180)); }
+    if (kind === 4) { const l = s.loads[who]; flash.push({ text: "MADE FAST", x: l.x, y: l.y - 10, colour: "#7ee787", left: 2 }); }
+  }
+}
+function play() {
+  if (menuPressed()) { mode = "join"; return; }
+  const s0 = over;
+  seats.forEach((q, i) => { const r = q.read(); api.input(i, r.x || 0, r.y || 0, (r.hook ? 1 : 0) | (r.haul ? 2 : 0) | (r.slack ? 4 : 0)); });
+  api.step();
+  const s = look(); happened(s);
+  if (s.outcome && !over) over = 0.001; else if (over) over += 1 / 60;
+  if (over > 1 && startPressed()) { if (s.outcome === 1) level = (level + 1) % 5; begin(); }
+  if (over === 0) edge("start", keys.has("Enter") || keys.has("Space") || pads().some(p => down(p, 9)));
+  return s;
+}
+function hud(s) {
+  g.setTransform(k, 0, 0, k, 0, 0);
+  text(`${level + 1}. ${LEVELS[level][0]}`, 5, 7, 6, "#fff", "left");
+  text(s.time.toFixed(0) + " s", W - 5, 7, 6, s.time > s.par ? "#fff9" : "#fff", "right");
+  s.loads.forEach((l, i) => {
+    const x = W / 2 - 30 + (i - (s.loads.length - 1) / 2) * 70;
+    g.fillStyle = "#0006"; g.fillRect(x, 4.5, 60, 5); g.fillStyle = l.damage > 0.6 ? "#ff6358" : "#d8b27a"; g.fillRect(x, 4.5, 60 * (1 - l.damage), 5);
+  });
+  if (s.time < 9 && !over) text(LEVELS[level][1], W / 2, H - 9, 6);
+  if (over) {
+    g.fillStyle = "#0009"; g.fillRect(0, H / 2 - 24, W, 48);
+    const whole = Math.round((1 - Math.max(...s.loads.map(l => l.damage))) * 100);
+    text(s.outcome === 1 ? "Made fast" : "Lost it", W / 2, H / 2 - 11, 13, s.outcome === 1 ? "#7ee787" : "#ff6358");
+    if (s.outcome === 1) text(`${s.time.toFixed(0)} s, ${whole}% whole` + (s.time <= s.par ? ", inside the good time of " : ".  Good time: ") + s.par + " s", W / 2, H / 2 + 3, 6);
+    text(s.outcome === 1 ? "Start: next" : "Start: again", W / 2, H / 2 + 15, 6);
+  }
+}
+function menu() {
+  g.setTransform(k, 0, 0, k, 0, 0); g.fillStyle = "#14304a"; g.fillRect(0, 0, W, H);
+  text("TOW", W / 2, 17, 18);
+  text("Rope up to the load, drag it over, and stop it in the dashed box.", W / 2, 32, 6);
+  for (let i = 0; i < 4; i++) {
+    const x = 14 + i * 58, q = seats[i];
+    g.strokeStyle = q ? TUG[i] : "#ffffff40"; g.lineWidth = 1; g.beginPath(); g.roundRect(x, 42, 54, 34, 3); g.stroke();
+    text(q ? q.name : "empty", x + 27, q ? 49 : 59, 7, q ? TUG[i] : "#ffffff80");
+    if (q) q.help.split("   ").forEach((h, j, a) => text(h, x + 27, 60.5 + (j - (a.length - 1) / 2) * 5.2 + 5, 4.6, "#fff"));
+  }
+  text("Controller: A to join, or Y to run two tugs with two sticks.  B to leave.", W / 2, 86, 5.4);
+  text("Keyboard: F joins on WASD, / joins on the arrows.", W / 2, 95, 5.4);
+  LEVELS.forEach(([name], i) => {
+    const x = 6 + i * 49; g.fillStyle = i === level ? "#2f6b9a" : "#0004"; g.beginPath(); g.roundRect(x, 104, 47, 14, 2); g.fill(); text(`${i + 1}. ${name}`, x + 23.5, 111, 5.2);
+  });
+  text(seats.length ? "Start, Enter or Space to play" : "Waiting for someone to join", W / 2, 131, 7, seats.length ? "#7ee787" : "#ffffff90");
+}
+// Sixty steps a second whatever the screen does
+let last = 0, owed = 0, seen = null;
+function frame(now) {
+  requestAnimationFrame(frame);
+  owed = Math.min(owed + (now - last) / 1000, 0.1); last = now;
+  while (owed >= 1 / 60) { owed -= 1 / 60; if (mode === "join") lobby(); else seen = play() ?? seen; }
+  if (mode === "join") menu(); else if (seen) { draw(seen); hud(seen); }
+}
+(async () => {
+  const bytes = Uint8Array.from(atob(WASM), c => c.charCodeAt(0));
+  api = (await WebAssembly.instantiate(bytes)).instance.exports; window.tow = api;
+  size(); requestAnimationFrame(t => { last = t; frame(t); });
+})();
+</script>
+</html>
