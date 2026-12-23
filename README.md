@@ -44,3 +44,5 @@ rope never.
 
     cargo test --release -p tow-core
     node test/page.mjs PLAYWRIGHT_CORE_FOLDER CHROMIUM
+
+Licence: [MIT](LICENSE).
